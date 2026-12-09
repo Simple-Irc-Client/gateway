@@ -2,9 +2,10 @@ import { randomBytes } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { IrcClient, ircCommand, type SocketMeta } from './irc-client.js';
 import { PlaybackBuffer } from './playback.js';
+import { LinePacer, type PacerLimits } from './line-pacer.js';
 
-export const RATE_LIMIT_MAX_MESSAGES = 50;
-export const RATE_LIMIT_WINDOW_MS = 5000;
+/** 50 lines at once, then 10 per second; a browser that keeps 500 more waiting is flooding. */
+export const SEND_LIMITS: PacerLimits = { burst: 50, refillIntervalMs: 100, maxQueued: 500 };
 
 // Above this many buffered bytes the browser counts as falling behind
 const WS_BUFFER_HIGH_WATER_MARK = 1024 * 1024;
@@ -38,9 +39,8 @@ export interface ConnectedClient {
   session: ResumableSession | null;
   serverConfig: ServerConfig;
   identUsername: string;
-  /** Lines in the current rate-limit window */
-  messageCount: number;
-  rateLimitWindowStart: number;
+  /** Paces the browser's lines to the IRC server */
+  outgoing: LinePacer;
   /** Set once the browser sends NICK or USER */
   isRegistered: boolean;
   /** Set once the IRC server accepts the registration (RPL_WELCOME) */
@@ -81,16 +81,16 @@ export class ClientManager {
             detachedAt: null,
             lingerTimer: null,
           };
+    const ircClient = new IrcClient();
     const client: ConnectedClient = {
       id: `c${clientIdCounter}`,
       ipAddress: clientIp,
       webSocket,
-      ircClient: new IrcClient(),
+      ircClient,
       session,
       serverConfig,
       identUsername: identUsername ?? `simple_irc_client_webchat_${clientIdCounter}`,
-      messageCount: 0,
-      rateLimitWindowStart: Date.now(),
+      outgoing: new LinePacer(SEND_LIMITS, (line) => this.writeToServer(client, line)),
       isRegistered: false,
       isWelcomed: false,
       quitRequested: false,
@@ -119,6 +119,7 @@ export class ClientManager {
     }
     client.removed = true;
 
+    client.outgoing.stop();
     this.stopWsPing(client);
     this.clearRegistrationTimeout(client);
     if (client.session) {
@@ -198,19 +199,26 @@ export class ClientManager {
     client.webSocket = webSocket;
   }
 
-  /** Counts one line against the client's fixed-window rate limit; `false` means drop it. */
-  allowMessage(client: ConnectedClient): boolean {
-    const now = Date.now();
-    if (now - client.rateLimitWindowStart >= RATE_LIMIT_WINDOW_MS) {
-      client.messageCount = 0;
-      client.rateLimitWindowStart = now;
+  /** Throws `PacerOverflowError` when the browser has too many lines waiting already. */
+  queueForServer(client: ConnectedClient, line: string): void {
+    client.outgoing.push(line);
+  }
+
+  /** Pauses the browser's reads while the IRC socket is backed up. */
+  private writeToServer(client: ConnectedClient, line: string): void {
+    const { ircClient, webSocket } = client;
+    const drained = ircClient.send(line);
+    if (drained || !ircClient.writable || webSocket?.readyState !== WebSocket.OPEN) {
+      return;
     }
-    client.messageCount++;
-    if (client.messageCount > RATE_LIMIT_MAX_MESSAGES) {
-      console.warn(`[${client.id}] Rate limit exceeded, dropping message`);
-      return false;
-    }
-    return true;
+    console.info(`[${client.id}] IRC backpressure, pausing WebSocket reads`);
+    webSocket.pause();
+    const resume = (): void => {
+      if (webSocket.readyState === WebSocket.OPEN) {
+        webSocket.resume();
+      }
+    };
+    ircClient.waitForDrain().then(resume, resume);
   }
 
   /** Marks the client registered on its first NICK or USER; returns whether this line did that. */

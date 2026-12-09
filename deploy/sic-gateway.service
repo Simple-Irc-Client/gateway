@@ -12,12 +12,13 @@ ExecStart=/usr/bin/podman run \
     --read-only \
     --memory 512m \
     --cpus 1 \
-    -p 8667:8667 \
+    -p 127.0.0.1:8667:8667 \
     -p 113:8113 \
     -e PORT=8667 \
     -e HOST=0.0.0.0 \
     -e PATH_PREFIX=/webirc \
     -e ALLOWED_ORIGINS=https://app.simpleircclient.com \
+    -e TRUST_PROXY=true \
     -e IDENTD_ENABLED=true \
     -e IDENTD_PORT=8113 \
     --health-cmd "node /app/healthcheck.js" \

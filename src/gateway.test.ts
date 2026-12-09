@@ -3,6 +3,7 @@ import { Gateway } from './gateway.js';
 import { loadConfig } from './config.js';
 import { IrcClient } from './irc-client.js';
 import { IdentdServer } from './identd.js';
+import { SEND_LIMITS } from './client-manager.js';
 import WebSocket from 'ws';
 import { createServer as createTcpServer, type Server as TcpServer } from 'node:net';
 
@@ -55,6 +56,30 @@ describe('Gateway', () => {
         setTimeout(() => reject(new Error('timeout')), 1000);
       })
     ).resolves.toBeUndefined();
+  });
+
+  describe('Encoding', () => {
+    const withEncoding = (encoding: string) => `${createWsUrl()}&encoding=${encodeURIComponent(encoding)}`;
+
+    /** Resolves with the HTTP status of a refused upgrade, or 101 once the WebSocket opens. */
+    const upgradeStatus = (url: string): Promise<number> =>
+      new Promise((resolve, reject) => {
+        const ws = new WebSocket(url);
+        ws.on('open', () => {
+          ws.close();
+          resolve(101);
+        });
+        ws.on('unexpected-response', (_request, response) => resolve(response.statusCode ?? 0));
+        ws.on('error', reject);
+      });
+
+    it('accepts an encoding label the app uses', async () => {
+      expect(await upgradeStatus(withEncoding('CP1251'))).toBe(101);
+    });
+
+    it('refuses an unknown encoding instead of falling back to UTF-8', async () => {
+      expect(await upgradeStatus(withEncoding('klingon'))).toBe(400);
+    });
   });
 
   it('rejects connections without host parameter', async () => {
@@ -525,7 +550,7 @@ describe('Gateway', () => {
     });
   });
 
-  describe('Rate limiting', () => {
+  describe('Send pacing', () => {
     let ircServer: TcpServer;
     let ircServerPort: number;
     let receivedLines: string[];
@@ -552,7 +577,7 @@ describe('Gateway', () => {
       await new Promise<void>((resolve) => ircServer.close(() => resolve()));
     });
 
-    it('forwards messages within the rate limit', async () => {
+    it('forwards a burst of messages at once', async () => {
       const ws = new WebSocket(createWsUrl('127.0.0.1', ircServerPort));
       await new Promise<void>((resolve) => ws.on('open', resolve));
 
@@ -573,23 +598,17 @@ describe('Gateway', () => {
       ws.close();
     });
 
-    it('drops messages exceeding rate limit of 50 per window', async () => {
+    it('delivers messages past the burst in order instead of dropping them', async () => {
       const ws = new WebSocket(createWsUrl('127.0.0.1', ircServerPort));
       await new Promise<void>((resolve) => ws.on('open', resolve));
 
-      // Wait for IRC connection to establish
-      await new Promise((r) => setTimeout(r, 100));
-      receivedLines = [];
-
-      // Send 60 messages rapidly (limit is 50 per 5s window)
-      for (let i = 0; i < 60; i++) {
-        ws.send(`PRIVMSG #test :message ${i}`);
+      const sent = Array.from({ length: SEND_LIMITS.burst + 10 }, (_, i) => `PRIVMSG #test :message ${i}`);
+      for (const line of sent) {
+        ws.send(line);
       }
 
-      await new Promise((r) => setTimeout(r, 300));
-
-      const privmsgs = receivedLines.filter((line) => line.startsWith('PRIVMSG'));
-      expect(privmsgs.length).toBe(50);
+      const privmsgs = () => receivedLines.filter((line) => line.startsWith('PRIVMSG'));
+      await vi.waitFor(() => expect(privmsgs()).toEqual(sent), { timeout: 5000 });
 
       ws.close();
     });
@@ -986,43 +1005,20 @@ describe('Gateway', () => {
     });
   });
 
-  describe('Per-line rate limiting', () => {
-    it('rate limits by line count, not by frame count', async () => {
-      loadConfig({
-        port: TEST_PORT,
-        host: '127.0.0.1',
-        path: '/webirc',
-        allowedOrigins: [],
-        blockPrivateHosts: false,
-        registrationTimeout: 0,
-      });
-      await gateway.stop();
-      gateway = new Gateway();
-      await gateway.start();
-
-      await new Promise((r) => setTimeout(r, 50));
-
-      // Track how many lines the IRC client actually receives
-      const sentLines: string[] = [];
-      vi.spyOn(IrcClient.prototype, 'send').mockImplementation(function (this: IrcClient, line: string) {
-        sentLines.push(line);
-        return true;
-      });
-
+  describe('Flood protection', () => {
+    it('counts lines, not frames, and ends a session that floods', async () => {
+      vi.spyOn(IrcClient.prototype, 'send').mockImplementation(() => true);
       const ws = new WebSocket(createWsUrl());
       await new Promise<void>((resolve) => ws.on('open', resolve));
+      const received: string[] = [];
+      ws.on('message', (data) => received.push(data.toString()));
+      const closed = new Promise<void>((resolve) => ws.on('close', () => resolve()));
 
-      // Send a single frame containing many IRC lines (far more than rate limit)
-      const lines = Array.from({ length: 200 }, (_, i) => `PRIVMSG #ch :msg${i}`);
-      ws.send(lines.join('\r\n'));
+      const flood = Array.from({ length: SEND_LIMITS.burst + SEND_LIMITS.maxQueued + 1 }, (_, i) => `PRIVMSG #ch :${i}`);
+      ws.send(flood.join('\r\n'));
 
-      await new Promise((r) => setTimeout(r, 200));
-
-      // Should have been rate limited — not all 200 lines should reach IRC
-      expect(sentLines.length).toBeLessThan(200);
-      expect(sentLines.length).toBeGreaterThan(0);
-
-      ws.close();
+      await closed;
+      expect(received).toContain('ERROR :Flooding');
     });
   });
 

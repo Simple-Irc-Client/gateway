@@ -2,11 +2,12 @@
 /**
  * Client Manager Tests
  *
- * Tests for client lifecycle management, rate limiting, and timeout functionality
+ * Tests for client lifecycle management, send pacing, and timeout functionality
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { ClientManager, RATE_LIMIT_MAX_MESSAGES, RATE_LIMIT_WINDOW_MS } from './client-manager.js';
+import { ClientManager, SEND_LIMITS } from './client-manager.js';
+import { PacerOverflowError } from './line-pacer.js';
 import { IrcClient } from './irc-client.js';
 
 // Mock WebSocket class for testing
@@ -129,66 +130,51 @@ describe('ClientManager', () => {
     });
   });
 
-  describe('Message Handling and Rate Limiting', () => {
-    it('allows messages within rate limit', () => {
+  describe('Sending to the IRC server and registration', () => {
+    const createSendingClient = () => {
       const serverConfig = { host: 'irc.example.com', port: 6667, tls: true, encoding: 'utf8' };
       const client = clientManager.createClient(mockWebSocket as any, '127.0.0.1', serverConfig, 'testuser');
+      const sent: string[] = [];
+      vi.spyOn(client.ircClient, 'send').mockImplementation((line: string) => {
+        sent.push(line);
+        return true;
+      });
+      const queueLines = (count: number) => {
+        for (let i = 0; i < count; i++) {
+          clientManager.queueForServer(client, `PRIVMSG #c :${i}`);
+        }
+      };
+      return { client, sent, queueLines };
+    };
 
-      // Mock Date.now() to return controlled values
-      const mockDateNow = vi.spyOn(Date, 'now');
-      const currentTime = client.rateLimitWindowStart;
-
-      // Send messages within limit
-      for (let i = 0; i < RATE_LIMIT_MAX_MESSAGES; i++) {
-        mockDateNow.mockReturnValue(currentTime + i * 100);
-        const result = clientManager.allowMessage(client);
-        expect(result).toBe(true);
-      }
-
-      expect(client.messageCount).toBe(RATE_LIMIT_MAX_MESSAGES);
-      mockDateNow.mockRestore();
+    it('sends a burst of lines at once', () => {
+      const { sent, queueLines } = createSendingClient();
+      queueLines(SEND_LIMITS.burst);
+      expect(sent).toHaveLength(SEND_LIMITS.burst);
     });
 
-    it('blocks messages exceeding rate limit', () => {
-      const serverConfig = { host: 'irc.example.com', port: 6667, tls: true, encoding: 'utf8' };
-      const client = clientManager.createClient(mockWebSocket as any, '127.0.0.1', serverConfig, 'testuser');
+    it('delays lines past the burst instead of dropping them', () => {
+      const { sent, queueLines } = createSendingClient();
+      queueLines(SEND_LIMITS.burst + 10);
+      expect(sent).toHaveLength(SEND_LIMITS.burst);
 
-      // Mock Date.now() to return controlled values
-      const mockDateNow = vi.spyOn(Date, 'now');
-      const currentTime = client.rateLimitWindowStart;
-
-      // Fill up the rate limit window (all within the same window)
-      for (let i = 0; i < RATE_LIMIT_MAX_MESSAGES; i++) {
-        mockDateNow.mockReturnValue(currentTime + i * 10);
-        clientManager.allowMessage(client);
-      }
-
-      // Next message should be blocked (still within the same window)
-      mockDateNow.mockReturnValue(currentTime + RATE_LIMIT_MAX_MESSAGES * 10);
-      const result = clientManager.allowMessage(client);
-      
-      expect(result).toBe(false);
-      expect(client.messageCount).toBe(RATE_LIMIT_MAX_MESSAGES + 1);
-
-      mockDateNow.mockRestore();
+      vi.advanceTimersByTime(10 * SEND_LIMITS.refillIntervalMs);
+      expect(sent).toEqual(Array.from({ length: SEND_LIMITS.burst + 10 }, (_, i) => `PRIVMSG #c :${i}`));
     });
 
-    it('resets rate limit after window expires', () => {
-      const serverConfig = { host: 'irc.example.com', port: 6667, tls: true, encoding: 'utf8' };
-      const client = clientManager.createClient(mockWebSocket as any, '127.0.0.1', serverConfig, 'testuser');
+    it('refuses a flood beyond the queue', () => {
+      const { client, queueLines } = createSendingClient();
+      queueLines(SEND_LIMITS.burst + SEND_LIMITS.maxQueued);
+      expect(() => clientManager.queueForServer(client, 'PRIVMSG #c :flood')).toThrow(PacerOverflowError);
+    });
 
-      // Fill up the rate limit window
-      for (let i = 0; i < RATE_LIMIT_MAX_MESSAGES; i++) {
-        clientManager.allowMessage(client);
-      }
+    it('sends nothing more once the client is removed', () => {
+      const { client, sent, queueLines } = createSendingClient();
+      queueLines(SEND_LIMITS.burst + 10);
+      clientManager.removeClient(client);
 
-      // Advance time past the rate limit window
-      vi.advanceTimersByTime(RATE_LIMIT_WINDOW_MS + 1);
-
-      // Should be able to send messages again
-      const result = clientManager.allowMessage(client);
-      expect(result).toBe(true);
-      expect(client.messageCount).toBe(1);
+      vi.advanceTimersByTime(10 * SEND_LIMITS.refillIntervalMs);
+      expect(sent).toHaveLength(SEND_LIMITS.burst);
     });
 
     it('detects registration commands', () => {

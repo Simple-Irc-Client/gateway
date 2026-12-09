@@ -115,7 +115,7 @@ secret. Re-run `bootstrap.sh` (as root) after changing the package set or sudoer
 | `PATH_PREFIX` | /webirc | WebSocket path |
 | `ALLOWED_ORIGINS` | `https://app.simpleircclient.com` | Comma-separated WebSocket `Origin` values; set this to your own frontend's origin |
 | `ALLOWED_SERVERS` | - | Comma-separated list (e.g., `irc.libera.chat:6697`); empty allows all |
-| `TRUST_PROXY` | false | Read the client IP from `X-Forwarded-For`; enable only behind a reverse proxy |
+| `TRUST_PROXY` | false | Read the client IP from the last `X-Forwarded-For` entry, the one the proxy appends; enable only behind a reverse proxy, and publish the port on `127.0.0.1` only so nobody can bypass it |
 | `BLOCK_PRIVATE_HOSTS` | true | Set to `false` to allow IRC servers on private or loopback addresses (local testing, LAN servers) |
 | `WEBIRC_PASSWORD` | - | WEBIRC password (optional) |
 | `WEBIRC_GATEWAY` | gateway | WEBIRC gateway name |

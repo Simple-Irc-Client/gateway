@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
-import iconv from 'iconv-lite';
+import { textCodecFor, type TextCodec } from './text-codec.js';
 
 const CONNECT_TIMEOUT_MS = 30_000;
 const PING_INTERVAL_MS = 30_000;
@@ -87,14 +87,14 @@ interface IrcClientEvents {
 export class IrcClient extends EventEmitter<IrcClientEvents> {
   private socket: net.Socket | null = null;
   private receiveBuffer = Buffer.alloc(0);
-  private encoding = 'utf8';
+  private codec: TextCodec = utf8Codec();
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
 
   connect(options: IrcClientOptions): void {
     this.destroy();
 
-    this.encoding = options.encoding;
+    this.codec = codecFor(options.encoding);
     this.receiveBuffer = Buffer.alloc(0);
 
     const target = { host: options.host, port: options.port, lookup: options.lookup };
@@ -259,10 +259,20 @@ export class IrcClient extends EventEmitter<IrcClientEvents> {
   }
 
   private decode(buffer: Buffer): string {
-    return this.encoding === 'utf8' ? buffer.toString('utf8') : iconv.decode(buffer, this.encoding);
+    return this.codec.decode(buffer);
   }
 
   private encode(text: string): Buffer {
-    return this.encoding === 'utf8' ? Buffer.from(text, 'utf8') : iconv.encode(text, this.encoding);
+    return this.codec.encode(text);
   }
 }
+
+const codecFor = (encoding: string): TextCodec => {
+  const codec = textCodecFor(encoding);
+  if (!codec) {
+    throw new Error(`Unsupported encoding: ${encoding}`);
+  }
+  return codec;
+};
+
+const utf8Codec = (): TextCodec => codecFor('utf8');

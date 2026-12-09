@@ -6,16 +6,11 @@ import { ircCommand, stripCRLF } from './irc-client.js';
 import type { IdentdServer } from './identd.js';
 import type { ClientManager, ConnectedClient, ServerConfig } from './client-manager.js';
 import { isPrivateHost, privateAddressGuard } from './security.js';
+import { textCodecFor } from './text-codec.js';
+import { clientIpOf } from './client-ip.js';
+import { PacerOverflowError } from './line-pacer.js';
 
-const ALLOWED_ENCODINGS = new Set([
-  'utf8', 'utf-8', 'ascii', 'latin1', 'iso-8859-1', 'iso-8859-2', 'iso-8859-3',
-  'iso-8859-4', 'iso-8859-5', 'iso-8859-6', 'iso-8859-7', 'iso-8859-8',
-  'iso-8859-9', 'iso-8859-10', 'iso-8859-13', 'iso-8859-14', 'iso-8859-15',
-  'iso-8859-16', 'windows-1250', 'windows-1251', 'windows-1252', 'windows-1253',
-  'windows-1254', 'windows-1255', 'windows-1256', 'windows-1257', 'windows-1258',
-  'koi8-r', 'koi8-u', 'shift_jis', 'euc-jp', 'euc-kr', 'gb2312', 'gbk', 'gb18030',
-  'big5', 'tis-620',
-]);
+const DEFAULT_ENCODING = 'utf8';
 
 // The IRC socket resumes once the browser's buffer falls below this
 const WS_BUFFER_LOW_WATER_MARK = 512 * 1024;
@@ -27,17 +22,6 @@ const RPL_WELCOME = '001';
 /** Close code for a WebSocket whose session was resumed on a newer one */
 const SESSION_REPLACED_CLOSE_CODE = 4001;
 
-/** The browser's address; X-Forwarded-For is trusted only behind a configured proxy. */
-const getClientIp = (request: IncomingMessage, trustProxy: boolean): string => {
-  if (trustProxy) {
-    const forwardedFor = request.headers['x-forwarded-for']?.toString().split(',')[0]?.trim();
-    if (forwardedFor) {
-      return forwardedFor;
-    }
-  }
-  return request.socket.remoteAddress ?? '127.0.0.1';
-};
-
 /** Reads the target IRC server from the query string; `null` when host or port is missing or invalid. */
 const parseServerConfig = (params: URLSearchParams): ServerConfig | null => {
   const host = params.get('host');
@@ -45,12 +29,11 @@ const parseServerConfig = (params: URLSearchParams): ServerConfig | null => {
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
     return null;
   }
-  const encoding = params.get('encoding') ?? 'utf8';
   return {
     host,
     port,
     tls: params.get('tls') === 'true',
-    encoding: ALLOWED_ENCODINGS.has(encoding.toLowerCase()) ? encoding : 'utf8',
+    encoding: params.get('encoding') ?? DEFAULT_ENCODING,
   };
 };
 
@@ -101,7 +84,7 @@ export class ConnectionHandler {
   handleWebSocketUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
     const config = getConfig();
     const url = new URL(request.url ?? '/', 'http://localhost');
-    const clientIp = getClientIp(request, config.trustProxy);
+    const clientIp = clientIpOf(request, config.trustProxy);
 
     if (url.pathname !== config.path) {
       this.rejectConnection(socket, 404, 'Not Found');
@@ -124,6 +107,11 @@ export class ConnectionHandler {
     const serverConfig = parseServerConfig(url.searchParams);
     if (!serverConfig) {
       this.rejectConnection(socket, 400, 'Bad Request - Missing or invalid host/port');
+      return;
+    }
+
+    if (!textCodecFor(serverConfig.encoding)) {
+      this.rejectConnection(socket, 400, 'Bad Request - Unsupported encoding');
       return;
     }
 
@@ -343,32 +331,26 @@ export class ConnectionHandler {
     console.log(`[${client.id}] Connecting to ${host}:${port}`);
   }
 
-  /** Lines from the browser; rate limited per line, so one large frame can't carry a flood. */
+  /** Lines from the browser, paced per line, so one large frame can't carry a flood. */
   private forwardToServer(client: ConnectedClient, webSocket: WebSocket, message: string): void {
-    const { ircClient } = client;
-
     for (const line of message.split(/[\r\n]+/)) {
       if (line.length === 0) {
         continue;
-      }
-      if (!this.clientManager.allowMessage(client)) {
-        return;
       }
       this.clientManager.checkRegistration(client, line);
       if (ircCommand(line) === 'QUIT') {
         client.quitRequested = true;
       }
-
-      const drained = ircClient.send(line);
-      if (!drained && ircClient.writable && webSocket.readyState === WebSocket.OPEN) {
-        console.info(`[${client.id}] IRC backpressure, pausing WebSocket reads`);
-        webSocket.pause();
-        const resume = (): void => {
-          if (webSocket.readyState === WebSocket.OPEN) {
-            webSocket.resume();
-          }
-        };
-        ircClient.waitForDrain().then(resume, resume);
+      try {
+        this.clientManager.queueForServer(client, line);
+      } catch (error) {
+        if (!(error instanceof PacerOverflowError)) {
+          throw error;
+        }
+        console.warn(`[${client.id}] Flooding, ending the session`);
+        this.clientManager.sendRawToClient(webSocket, 'ERROR :Flooding');
+        this.endSession(client);
+        return;
       }
     }
   }
